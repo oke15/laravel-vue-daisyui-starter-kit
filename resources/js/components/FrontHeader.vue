@@ -4,6 +4,7 @@ import { Link, usePage } from '@inertiajs/vue3';
 import FrontNavLinks from '@/components/front-header/FrontNavLinks.vue';
 import MobileMenu from '@/components/front-header/MobileMenu.vue';
 import ProfileDropdown from '@/components/front-header/ProfileDropdown.vue';
+import ThemeToggle from '@/components/ThemeToggle.vue';
 import { home, login } from '@/routes';
 
 type DropdownName = 'mobile' | 'profile';
@@ -91,6 +92,8 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="navbar-end gap-2">
+                <ThemeToggle />
+
                 <Link
                     v-if="!user"
                     :href="loginUrl"

@@ -43,6 +43,7 @@ const isDashboardActive = computed(
                 :class="{ 'menu-active': isHomeActive }"
                 :aria-current="isHomeActive ? 'page' : undefined"
                 @click="emit('navigate')"
+                view-transition
             >
                 <svg
                     class="size-4"
@@ -67,6 +68,7 @@ const isDashboardActive = computed(
                 :class="{ 'menu-active': isDashboardActive }"
                 :aria-current="isDashboardActive ? 'page' : undefined"
                 @click="emit('navigate')"
+                view-transition
             >
                 <svg
                     class="size-4"
