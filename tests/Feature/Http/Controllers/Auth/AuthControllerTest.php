@@ -8,7 +8,7 @@ it('renders the login page for guests', function () {
 
     $response->assertOk()
         ->assertInertia(fn (Assert $page) => $page
-            ->component('Auth/Login')
+            ->component('auth/Login')
         );
 });
 

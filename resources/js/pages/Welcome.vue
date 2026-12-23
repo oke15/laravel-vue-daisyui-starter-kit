@@ -1,26 +1,31 @@
 <script setup lang="ts">
 import { Head, Link, usePage } from '@inertiajs/vue3';
+import FrontLayout from '@/layouts/FrontLayout.vue';
 import { dashboard, login } from '@/routes';
+
+defineOptions({ layout: FrontLayout });
 
 const page = usePage();
 </script>
 
 <template>
-    <div>
+    <div class="flex flex-1 flex-col bg-base-200">
         <Head title="Welcome" />
 
-        <main
-            class="flex min-h-screen flex-col items-center justify-center gap-6 bg-base-200 px-6 text-center"
+        <section
+            class="flex flex-1 flex-col items-center justify-center gap-6 px-6 py-16 text-center"
         >
             <div class="space-y-3">
-                <h1 class="text-4xl font-bold">{{ page.props.name }}</h1>
-                <p class="max-w-md text-base-content/70">
+                <h1 class="text-4xl font-bold tracking-tight sm:text-5xl">
+                    {{ page.props.name }}
+                </h1>
+                <p class="mx-auto max-w-md text-base text-base-content/70">
                     Starter kit Laravel, Vue, Inertia, dan DaisyUI dengan
                     autentikasi Google.
                 </p>
             </div>
 
-            <div class="flex gap-3">
+            <div class="flex flex-wrap justify-center gap-3">
                 <Link
                     v-if="page.props.auth.user"
                     :href="dashboard.url()"
@@ -32,6 +37,6 @@ const page = usePage();
                     Masuk
                 </Link>
             </div>
-        </main>
+        </section>
     </div>
 </template>

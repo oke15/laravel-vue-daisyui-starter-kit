@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Membuat rilis SemVer: vMAJOR.MINOR.PATCH
+# Alur: hitung versi berikutnya -> generate entry CHANGELOG.md dari git log ->
+# commit changelog -> annotated tag -> push branch + tag -> GitHub Release (memicu deploy).
+
+# ===== Konfigurasi project (opsional, bisa dioverride via environment) =====
+REPO_BRANCH="${RELEASE_BRANCH:-}"
+REPO_REMOTE="${RELEASE_REMOTE:-origin}"
+CHANGELOG_FILE="${RELEASE_CHANGELOG_FILE:-CHANGELOG.md}"
+TAG_PREFIX="${RELEASE_TAG_PREFIX-v}"
+INITIAL_VERSION="${RELEASE_INITIAL_VERSION:-0.1.0}"
+ASSUME_YES=0
+DRY_RUN=0
+BUMP="patch"
+WORK_DIR=""
+HAD_CHANGELOG=0
+
+usage() {
+    cat <<EOF
+Usage: $0 [options]
+
+Membuat rilis SemVer (${TAG_PREFIX}MAJOR.MINOR.PATCH) dari HEAD:
+  1. Hitung versi berikutnya dari tag versi terakhir
+  2. Generate entry ${CHANGELOG_FILE} dari commit sejak tag sebelumnya
+  3. Commit ${CHANGELOG_FILE}
+  4. Membuat annotated tag dan push branch + tag
+  5. Membuat GitHub Release (memicu workflow deploy)
+
+Options:
+  --major     Naikkan versi MAJOR (reset MINOR & PATCH)
+  --minor     Naikkan versi MINOR (reset PATCH)
+  --patch     Naikkan versi PATCH (default)
+  --dry-run   Tampilkan versi berikutnya + preview entry tanpa membuat tag/release
+  -y, --yes   Lewati konfirmasi
+  -h, --help  Tampilkan bantuan ini
+
+Environment:
+  RELEASE_DATE=YYYY-MM-DD              Tanggal heading changelog (default: hari ini)
+  RELEASE_BRANCH=<branch>              Branch yang boleh dirilis (default: deteksi otomatis, fallback main)
+  RELEASE_REMOTE=origin                Remote tujuan (default: origin)
+  RELEASE_CHANGELOG_FILE=CHANGELOG.md  Nama file changelog (default: CHANGELOG.md)
+  RELEASE_TAG_PREFIX=v                 Prefix tag versi (default: v)
+  RELEASE_INITIAL_VERSION=0.1.0        Versi awal jika belum ada tag (default: 0.1.0)
+EOF
+}
+
+cleanup() {
+    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+}
+
+trap cleanup EXIT
+
+resolve_date() {
+    if [ -z "${RELEASE_DATE:-}" ]; then
+        date +%Y-%m-%d
+        return
+    fi
+
+    case "$RELEASE_DATE" in
+        [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+        *)
+            echo "RELEASE_DATE harus berformat YYYY-MM-DD (contoh: 2027-01-05)." >&2
+            exit 2
+            ;;
+    esac
+
+    local normalized=""
+    if normalized="$(date -d "$RELEASE_DATE" +%Y-%m-%d 2>/dev/null)" && [ "$normalized" = "$RELEASE_DATE" ]; then
+        echo "$normalized"
+    elif normalized="$(date -j -f "%Y-%m-%d" "$RELEASE_DATE" +%Y-%m-%d 2>/dev/null)" && [ "$normalized" = "$RELEASE_DATE" ]; then
+        echo "$normalized"
+    else
+        echo "Tanggal tidak valid: $RELEASE_DATE" >&2
+        exit 2
+    fi
+}
+
+detect_repo_branch() {
+    local ref
+    ref="$(git symbolic-ref --quiet --short "refs/remotes/${REPO_REMOTE}/HEAD" 2>/dev/null || true)"
+    if [ -n "$ref" ]; then
+        echo "${ref#"${REPO_REMOTE}/"}"
+    else
+        echo "main"
+    fi
+}
+
+previous_tag() {
+    git describe --tags --abbrev=0 --match "${TAG_PREFIX}[0-9]*.[0-9]*.[0-9]*" HEAD 2>/dev/null || true
+}
+
+next_version_tag() {
+    local prev_tag="$1"
+    local version major minor patch
+
+    if [ -z "$prev_tag" ]; then
+        echo "${TAG_PREFIX}${INITIAL_VERSION}"
+        return
+    fi
+
+    version="${prev_tag#"$TAG_PREFIX"}"
+    major="${version%%.*}"
+    minor="${version#*.}"
+    minor="${minor%%.*}"
+    patch="${version##*.}"
+
+    case "$major" in
+        '' | *[!0-9]*) echo "Tag versi tidak valid: $prev_tag" >&2; exit 1 ;;
+    esac
+    case "$minor" in
+        '' | *[!0-9]*) echo "Tag versi tidak valid: $prev_tag" >&2; exit 1 ;;
+    esac
+    case "$patch" in
+        '' | *[!0-9]*) echo "Tag versi tidak valid: $prev_tag" >&2; exit 1 ;;
+    esac
+
+    major=$((10#$major))
+    minor=$((10#$minor))
+    patch=$((10#$patch))
+
+    case "$BUMP" in
+        major)
+            major=$((major + 1))
+            minor=0
+            patch=0
+            ;;
+        minor)
+            minor=$((minor + 1))
+            patch=0
+            ;;
+        *)
+            patch=$((patch + 1))
+            ;;
+    esac
+
+    echo "${TAG_PREFIX}${major}.${minor}.${patch}"
+}
+
+repo_web_url() {
+    local url host path
+    url="$(git config --get "remote.${REPO_REMOTE}.url" 2>/dev/null || true)"
+    [ -n "$url" ] || return 0
+
+    case "$url" in
+        git@*:*)
+            host="${url#git@}"
+            host="${host%%:*}"
+            path="${url#*:}"
+            echo "https://${host}/${path%.git}"
+            ;;
+        ssh://git@*)
+            url="${url#ssh://git@}"
+            echo "https://${url%.git}"
+            ;;
+        http://* | https://*)
+            echo "${url%.git}"
+            ;;
+    esac
+}
+
+generate_body() {
+    local prev_tag="$1"
+    local tag="$2"
+    local web_url="$3"
+    local git_range="$4"
+    local titles=("Fitur" "Perbaikan" "Dokumentasi" "Perubahan" "Pemeliharaan" "Lainnya")
+    local hash subject raw_prefix scope type desc idx count=0 i
+
+    rm -f "$WORK_DIR"/category-*.txt
+    for i in 0 1 2 3 4 5; do
+        : > "$WORK_DIR/category-${i}.txt"
+    done
+
+    while IFS=$'\t' read -r hash subject; do
+        [ -n "$hash" ] || continue
+        count=$((count + 1))
+        idx=5
+        desc="$subject"
+        scope=""
+
+        case "$subject" in
+            *:*)
+                raw_prefix="${subject%%:*}"
+                type="${raw_prefix%%(*}"
+                type="${type%!}"
+                type="$(printf '%s' "$type" | tr '[:upper:]' '[:lower:]')"
+                case "$type" in
+                    feat) idx=0 ;;
+                    fix) idx=1 ;;
+                    docs) idx=2 ;;
+                    refactor | perf | style) idx=3 ;;
+                    chore | test | build | ci) idx=4 ;;
+                    *) type="" ;;
+                esac
+                if [ -n "$type" ]; then
+                    desc="${subject#*:}"
+                    desc="$(printf '%s' "$desc" | sed 's/^[[:space:]]*//')"
+                    case "$raw_prefix" in
+                        *\(*\)) scope="${raw_prefix#*(}"; scope="${scope%%)*}" ;;
+                    esac
+                fi
+                ;;
+        esac
+
+        if [ -n "$scope" ]; then
+            printf -- '- **%s**: %s (%s)\n' "$scope" "$desc" "$hash" >> "$WORK_DIR/category-${idx}.txt"
+        else
+            printf -- '- %s (%s)\n' "$desc" "$hash" >> "$WORK_DIR/category-${idx}.txt"
+        fi
+    done < <(git log --no-merges --pretty=tformat:'%h%x09%s' "$git_range")
+
+    if [ "$count" -eq 0 ]; then
+        return 1
+    fi
+
+    for i in 0 1 2 3 4 5; do
+        if [ -s "$WORK_DIR/category-${i}.txt" ]; then
+            printf '### %s\n\n' "${titles[$i]}"
+            cat "$WORK_DIR/category-${i}.txt"
+            printf '\n'
+        fi
+    done
+
+    if [ -n "$web_url" ]; then
+        if [ -n "$prev_tag" ]; then
+            printf '**Full Changelog**: %s/compare/%s...%s\n' "$web_url" "$prev_tag" "$tag"
+        else
+            printf '**Full Changelog**: %s/commits/%s\n' "$web_url" "$tag"
+        fi
+    fi
+}
+
+changelog_header() {
+    local baseline="$1"
+
+    printf '# Changelog\n\nSemua perubahan penting pada project ini dicatat di file ini.'
+    if [ -n "$baseline" ]; then
+        printf ' Mulai dari rilis setelah `%s`.' "$baseline"
+    fi
+    printf '\nVersi mengikuti format SemVer `%sMAJOR.MINOR.PATCH`.\n' "$TAG_PREFIX"
+}
+
+write_changelog() {
+    local tag="$1"
+    local date="$2"
+    local body="$3"
+    local prev_tag="$4"
+
+    {
+        printf '## %s - %s\n\n' "$tag" "$date"
+        printf '%s\n\n' "$body"
+    } > "$WORK_DIR/entry.md"
+
+    if [ -f "$CHANGELOG_FILE" ]; then
+        awk -v entry_file="$WORK_DIR/entry.md" '
+            BEGIN {
+                while ((getline line < entry_file) > 0) {
+                    entry = entry line "\n"
+                }
+                close(entry_file)
+                inserted = 0
+            }
+            {
+                if (!inserted && $0 ~ /^## /) {
+                    printf "%s", entry
+                    inserted = 1
+                }
+                print
+            }
+            END {
+                if (!inserted) {
+                    printf "\n%s", entry
+                }
+            }
+        ' "$CHANGELOG_FILE" > "$WORK_DIR/CHANGELOG.new"
+        cat "$WORK_DIR/CHANGELOG.new" > "$CHANGELOG_FILE"
+    else
+        changelog_header "$prev_tag" > "$CHANGELOG_FILE"
+        printf '\n' >> "$CHANGELOG_FILE"
+        cat "$WORK_DIR/entry.md" >> "$CHANGELOG_FILE"
+    fi
+}
+
+restore_changelog() {
+    git reset -q HEAD -- "$CHANGELOG_FILE" >/dev/null 2>&1 || true
+    if [ "$HAD_CHANGELOG" -eq 1 ]; then
+        cp "$WORK_DIR/CHANGELOG.bak" "$CHANGELOG_FILE"
+    else
+        rm -f "$CHANGELOG_FILE"
+    fi
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --major) BUMP="major" ;;
+        --minor) BUMP="minor" ;;
+        --patch) BUMP="patch" ;;
+        --dry-run) DRY_RUN=1 ;;
+        -y | --yes) ASSUME_YES=1 ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Opsi tidak dikenal: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "Harus dijalankan di dalam repository git." >&2
+    exit 1
+fi
+
+if [ -z "$REPO_BRANCH" ]; then
+    REPO_BRANCH="$(detect_repo_branch)"
+fi
+
+REPO_NAME="$(basename "$(git rev-parse --show-toplevel)")"
+REPO_NAME="$(printf '%s' "$REPO_NAME" | tr -cs 'A-Za-z0-9._-' '-')"
+REPO_NAME="${REPO_NAME:-repo}"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${REPO_NAME}-release.XXXXXX")"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    TODAY="$(resolve_date)"
+    PREV_TAG="$(previous_tag)"
+    NEXT_TAG="$(next_version_tag "$PREV_TAG")"
+    if [ -n "$PREV_TAG" ]; then
+        RANGE="${PREV_TAG}..HEAD"
+    else
+        RANGE="HEAD"
+    fi
+
+    echo "$NEXT_TAG"
+    if BODY="$(generate_body "$PREV_TAG" "$NEXT_TAG" "$(repo_web_url)" "$RANGE")"; then
+        printf '\n## %s - %s\n\n%s\n' "$NEXT_TAG" "$TODAY" "$BODY"
+    else
+        echo "Belum ada commit baru sejak ${PREV_TAG:-awal riwayat}."
+    fi
+    exit 0
+fi
+
+if [ -n "$(git status --porcelain)" ]; then
+    echo "Working tree belum bersih. Commit atau stash perubahan dulu." >&2
+    exit 1
+fi
+
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+if [ "$CURRENT_BRANCH" != "$REPO_BRANCH" ]; then
+    echo "Rilis hanya boleh dari branch '$REPO_BRANCH' (sekarang: '$CURRENT_BRANCH')." >&2
+    exit 1
+fi
+
+if ! git fetch "$REPO_REMOTE" --tags >/dev/null; then
+    echo "Gagal mengambil tag dari remote '$REPO_REMOTE'." >&2
+    exit 1
+fi
+
+REMOTE_BRANCH_REF="refs/remotes/${REPO_REMOTE}/${REPO_BRANCH}"
+if git rev-parse -q --verify "$REMOTE_BRANCH_REF" >/dev/null; then
+    if ! git merge-base --is-ancestor "$REMOTE_BRANCH_REF" HEAD; then
+        echo "HEAD belum memuat commit terbaru dari ${REPO_REMOTE}/${REPO_BRANCH}. Pull dulu." >&2
+        exit 1
+    fi
+fi
+
+TODAY="$(resolve_date)"
+PREV_TAG="$(previous_tag)"
+NEXT_TAG="$(next_version_tag "$PREV_TAG")"
+if git rev-parse -q --verify "refs/tags/$NEXT_TAG" >/dev/null; then
+    echo "Tag $NEXT_TAG sudah ada." >&2
+    exit 1
+fi
+
+if [ -n "$PREV_TAG" ]; then
+    RANGE="${PREV_TAG}..HEAD"
+else
+    RANGE="HEAD"
+fi
+
+if ! BODY="$(generate_body "$PREV_TAG" "$NEXT_TAG" "$(repo_web_url)" "$RANGE")"; then
+    echo "Tidak ada commit baru sejak ${PREV_TAG:-awal riwayat}. Tidak ada yang dirilis." >&2
+    exit 1
+fi
+
+if ! command -v gh >/dev/null 2>&1; then
+    echo "GitHub CLI (gh) tidak ditemukan. Pasang dulu (https://cli.github.com/) sebelum rilis." >&2
+    exit 1
+fi
+
+if ! gh auth status >/dev/null 2>&1; then
+    echo "GitHub CLI belum login. Jalankan: gh auth login" >&2
+    exit 1
+fi
+
+COMMIT="$(git rev-parse --short HEAD)"
+echo "Rilis $NEXT_TAG akan dibuat di commit $COMMIT ($CURRENT_BRANCH)."
+printf '\nPreview entry %s:\n\n## %s - %s\n\n%s\n\n' "$CHANGELOG_FILE" "$NEXT_TAG" "$TODAY" "$BODY"
+
+if [ "$ASSUME_YES" -ne 1 ]; then
+    printf "Lanjutkan? [y/N] "
+    reply=""
+    read -r reply || true
+    case "$reply" in
+        y | Y | yes | YES) ;;
+        *)
+            echo "Dibatalkan."
+            exit 1
+            ;;
+    esac
+fi
+
+if [ -f "$CHANGELOG_FILE" ]; then
+    cp "$CHANGELOG_FILE" "$WORK_DIR/CHANGELOG.bak"
+    HAD_CHANGELOG=1
+fi
+
+ORIGINAL_HEAD="$(git rev-parse HEAD)"
+
+write_changelog "$NEXT_TAG" "$TODAY" "$BODY" "$PREV_TAG"
+
+if ! git add "$CHANGELOG_FILE" || ! git commit -q -m "chore: update changelog for $NEXT_TAG"; then
+    restore_changelog
+    echo "Gagal commit ${CHANGELOG_FILE}; perubahan dikembalikan." >&2
+    exit 1
+fi
+echo "${CHANGELOG_FILE} diperbarui dan di-commit."
+
+if ! git tag -a "$NEXT_TAG" -m "Release $NEXT_TAG"; then
+    git reset -q --mixed "$ORIGINAL_HEAD" >/dev/null 2>&1 || true
+    restore_changelog
+    echo "Gagal membuat tag $NEXT_TAG; commit changelog dibatalkan." >&2
+    exit 1
+fi
+echo "Tag $NEXT_TAG dibuat."
+
+if ! git push --atomic "$REPO_REMOTE" "$REPO_BRANCH" "refs/tags/$NEXT_TAG"; then
+    git tag -d "$NEXT_TAG" >/dev/null 2>&1 || true
+    git reset -q --mixed "$ORIGINAL_HEAD" >/dev/null 2>&1 || true
+    restore_changelog
+    echo "Gagal push branch/tag; commit, tag, dan perubahan ${CHANGELOG_FILE} dikembalikan." >&2
+    exit 1
+fi
+
+printf '%s\n' "$BODY" > "$WORK_DIR/release-notes.md"
+
+if ! gh release create "$NEXT_TAG" --verify-tag --title "$NEXT_TAG" --notes-file "$WORK_DIR/release-notes.md"; then
+    echo "Branch dan tag sudah ter-push, tapi GitHub Release gagal dibuat. Buat release manual:" >&2
+    echo "  gh release create $NEXT_TAG --verify-tag --title \"$NEXT_TAG\"" >&2
+    echo "  (lalu salin entry terbaru dari ${CHANGELOG_FILE} ke body release)" >&2
+    exit 1
+fi
+
+echo "Release $NEXT_TAG berhasil dibuat. Workflow deploy akan berjalan otomatis."
