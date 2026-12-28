@@ -19,4 +19,3 @@ Versi mengikuti format SemVer `vMAJOR.MINOR.PATCH`.
 - first commit (ab16c2a)
 
 **Full Changelog**: https://github.com/oke15/laravel-vue-daisyui-starter-kit/commits/v0.1.0
-
